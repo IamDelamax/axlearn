@@ -689,3 +689,102 @@ class TPUGKELeaderWorkerSetTest(TestCase):
             for key, value in labels.items():
                 self.assertIn(key, lws_labels)
                 self.assertEqual(lws_labels[key], value)
+
+    @parameterized.parameters(
+        # User labels coexist with auto-provisioning labels.
+        dict(
+            labels={"team": "research", "env": "prod"},
+            enable_tpu_slice_auto_provisioning=True,
+            topology_assignment=[["subblock-1", "subblock-2"]],
+        ),
+        # Only auto-provisioning labels, no user labels.
+        dict(
+            labels=None,
+            enable_tpu_slice_auto_provisioning=True,
+            topology_assignment=[["subblock-1", "subblock-2"]],
+        ),
+        # User labels without auto provisioning.
+        dict(
+            labels={"env": "staging", "version": "v2"},
+            enable_tpu_slice_auto_provisioning=False,
+            topology_assignment=None,
+        ),
+        # No labels at all.
+        dict(
+            labels=None,
+            enable_tpu_slice_auto_provisioning=False,
+            topology_assignment=None,
+        ),
+        # Empty labels dict with auto provisioning.
+        dict(
+            labels={},
+            enable_tpu_slice_auto_provisioning=True,
+            topology_assignment=[["subblock-1", "subblock-2"]],
+        ),
+        # Auto provisioning enabled but no topology assignment.
+        dict(
+            labels={"team": "ml"},
+            enable_tpu_slice_auto_provisioning=True,
+            topology_assignment=None,
+        ),
+    )
+    def test_labels_propagated_to_k8s_resources(
+        self,
+        labels,
+        enable_tpu_slice_auto_provisioning,
+        topology_assignment,
+    ):
+        """Verify labels from config are propagated to the underlying K8s resources
+        created by _build_leaderworkerset, including correct merging with
+        auto-provisioning labels and no interference with the worker template."""
+        cfg, bundler_cfg = self._job_config(
+            command="test-command",
+            bundler_cls=CloudBuildBundler,
+            enable_tpu_slice_auto_provisioning=enable_tpu_slice_auto_provisioning,
+        )
+        cfg = cfg.set(labels=labels)
+
+        gke_job: job.GKELeaderWorkerSet = cfg.instantiate(bundler=bundler_cfg.instantiate())
+
+        # Mock the builder to return a deterministic leader worker template.
+        worker_template_labels = {"app": "worker"}
+        mock_leader_worker_template = {
+            "size": 8,
+            "workerTemplate": {
+                "metadata": {"labels": worker_template_labels.copy()},
+                "spec": {"containers": []},
+            },
+        }
+        mock_builder = mock.Mock()
+        mock_builder.return_value = mock_leader_worker_template
+        gke_job._builder = mock_builder
+
+        with mock.patch(
+            f"{job.__name__}.get_topology_assignment",
+            return_value=topology_assignment,
+        ):
+            lws_spec = gke_job._build_leaderworkerset()
+
+        metadata = lws_spec["metadata"]
+        actual_labels = metadata.get("labels", {})
+
+        # Build expected labels from user labels + auto-provisioning.
+        expected_labels = dict(labels) if labels else {}
+        auto_prov_key = "tpu-provisioner.cloud.google.com/slice-autoprovisioning"
+        if enable_tpu_slice_auto_provisioning and topology_assignment:
+            expected_labels[auto_prov_key] = "async"
+
+        # Assert exact label match on the LWS metadata.
+        self.assertEqual(expected_labels, actual_labels)
+
+        # Assert resource name is correct.
+        self.assertEqual(cfg.name, metadata["name"])
+
+        # Assert spec is correctly structured.
+        spec = lws_spec["spec"]
+        self.assertEqual(cfg.num_replicas, spec["replicas"])
+        self.assertEqual(mock_leader_worker_template, spec["leaderWorkerTemplate"])
+
+        # Assert worker template labels remain unmodified by LWS label propagation.
+        actual_worker_labels = spec["leaderWorkerTemplate"]["workerTemplate"]["metadata"]["labels"]
+        self.assertEqual(worker_template_labels, actual_worker_labels)
